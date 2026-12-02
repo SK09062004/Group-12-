@@ -1,0 +1,3 @@
+study,n_samples,n_PD,n_Control,n_female,n_male,n_genes,n_isoforms,median_lib_millions
+GSE168496,15,8,7,6,9,67186,271742,28.4
+GSE136666,8,4,4,3,5,67186,271742,34.9

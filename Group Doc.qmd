@@ -1,0 +1,249 @@
+---
+title: "Group doc"
+format: html
+editor: visual
+---
+
+## Meta Table 
+
+```{r}
+library(tidyverse); library(DESeq2)
+
+# Course functions and isoform info (from the exam instructions)
+load(file = '/home/projects/22140/exam_data/exam_functions.Rdata')
+isoInfo <- read_rds(paste0('/home/projects/22140/exam_data/',
+                           'Homo_sapiens.GRCh38.107.chr_patch_hapl_scaff_tx_info.Rds'))
+
+# ---- Metadata (typed in from the course sample sheet) ----
+# GSE168496: 7 control + 8 PD, substantia nigra. pmd = post-mortem delay in hours.
+meta1 <- tribble(
+  ~sample,      ~condition, ~sex,     ~age, ~pmd,  ~braak,
+  "GSM5144785", "Control",  "Male",     88,  5.67,  4,
+  "GSM5144786", "Control",  "Female",   65, 12.83,  1,
+  "GSM5144787", "Control",  "Female",   41, 13.50,  0,
+  "GSM5144788", "Control",  "Female",   73, 13.58,  2,
+  "GSM5144789", "Control",  "Male",     96,  6.50,  1,
+  "GSM5144791", "Control",  "Male",    102,  5.00,  3,
+  "GSM5144796", "Control",  "Male",     72,  4.33,  2,
+  "GSM5144792", "PD",       "Female",   66,  7.17,  1,
+  "GSM5144793", "PD",       "Male",     75,  5.50,  1,
+  "GSM5144794", "PD",       "Male",     70,  6.83,  3,
+  "GSM5144795", "PD",       "Male",     86,  4.83,  2,
+  "GSM5144797", "PD",       "Male",     65,  4.83,  0,
+  "GSM5144798", "PD",       "Female",   87,  7.92,  3,
+  "GSM5144799", "PD",       "Female",   77,  8.42,  2,
+  "GSM5144800", "PD",       "Male",     73,  6.83,  3
+)
+
+# GSE136666: substantia nigra only (putamen samples excluded). No age/pmd available.
+meta2 <- tribble(
+  ~sample,      ~condition, ~sex,
+  "GSM4054763", "Control",  "Female",
+  "GSM4054764", "Control",  "Female",
+  "GSM4054765", "Control",  "Male",
+  "GSM4054766", "Control",  "Male",
+  "GSM4054768", "PD",       "Female",
+  "GSM4054770", "PD",       "Male",
+  "GSM4054771", "PD",       "Male",
+  "GSM4054772", "PD",       "Male"
+)
+
+meta <- list(GSE168496 = meta1, GSE136666 = meta2)
+studies <- names(meta)
+
+# ---- Load counts and align to metadata ----
+iso_counts <- list(); gene_counts <- list()
+for (s in studies) {
+  iso_all  <- loadIsoformCountMatrix(s)                  # < 1 min
+  colnames(iso_all)[1:5]                                 # check: sample IDs are GSM...
+  m <- as.data.frame(meta[[s]]); rownames(m) <- m$sample
+  m$condition <- factor(m$condition, levels = c("Control", "PD"))
+  m$sex       <- factor(m$sex)
+  stopifnot(all(m$sample %in% colnames(iso_all)))
+  iso_counts[[s]]  <- iso_all[, m$sample]                # drops putamen etc., fixes order
+  gene_counts[[s]] <- extractGeneCountMatrixFromIsoCounts(iso_counts[[s]])  # 2-3 min
+  meta[[s]] <- m
+  stopifnot(all(colnames(gene_counts[[s]]) == rownames(m)))
+}
+lapply(meta, function(m) table(m$condition))   # expect 7/8 and 4/4
+```
+
+## Checking Alignment
+
+```{r}
+all(colnames(gene_counts[["GSE168496"]]) == rownames(meta[["GSE168496"]]))
+all(colnames(gene_counts[["GSE136666"]]) == rownames(meta[["GSE136666"]]))
+```
+
+## Sex Balance
+
+```{r}
+lapply(meta, function(m) table(sex = m$sex, condition = m$condition))
+```
+
+```{r}
+proj <- "/net/pupil1/home/people/s263774/Projects/Group-12-"   # your exact folder name
+
+base <- file.path(proj, "data", "processed")
+fig  <- file.path(proj, "results", "figures")
+tab  <- file.path(proj, "results", "tables")
+for (d in c(base, fig, tab)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+for (s in names(meta)) {
+  saveRDS(iso_counts[[s]],  file.path(base, paste0(s, "_iso_counts.rds")))
+  saveRDS(gene_counts[[s]], file.path(base, paste0(s, "_gene_counts.rds")))
+  saveRDS(meta[[s]],        file.path(base, paste0(s, "_meta.rds")))
+}
+saveRDS(isoInfo, file.path(base, "isoform_info.rds"))
+
+list.files(base)    # expect 7 files
+```
+
+## Setup
+
+```{r}
+library(tidyverse)
+library(DESeq2)
+library(pheatmap)
+studies <- c("GSE168496", "GSE136666")
+```
+
+## Lib Sizes
+
+```{r}
+lib_df <- map_dfr(studies, function(s) {
+  tibble(study = s, sample = colnames(gene_counts[[s]]),
+         lib_size = colSums(gene_counts[[s]]),
+         condition = meta[[s]]$condition)
+})
+
+p_lib <- ggplot(lib_df, aes(sample, lib_size / 1e6, fill = condition)) +
+  geom_col() + facet_wrap(~ study, scales = "free_x") +
+  labs(y = "Library size (million counts)", x = NULL) +
+  theme_bw() + theme(axis.text.x = element_text(angle = 90, hjust = 1))
+p_lib
+ggsave(file.path(fig, "QC_library_sizes.png"), p_lib, width = 10, height = 5, dpi = 300)
+```
+
+## Filter low counts, then VST
+
+```{r}
+vst_list <- list()
+for (s in studies) {
+  keep <- rowSums(gene_counts[[s]] >= 10) >= 4
+  message(s, ": keeping ", sum(keep), " of ", length(keep), " genes")
+  dds <- DESeqDataSetFromMatrix(gene_counts[[s]][keep, ], meta[[s]], design = ~ 1)
+  vst_list[[s]] <- vst(dds, blind = TRUE)
+}
+```
+
+```{r}
+pca_plot <- function(vsd, s, v) {
+  d  <- plotPCA(vsd, intgroup = v, returnData = TRUE)
+  pv <- round(100 * attr(d, "percentVar"))
+  ggplot(d, aes(PC1, PC2, colour = .data[[v]])) +
+    geom_point(size = 3) +
+    geom_text(aes(label = name), size = 2.5, vjust = -1, show.legend = FALSE) +
+    labs(title = paste(s, "coloured by", v),
+         x = paste0("PC1: ", pv[1], "%"), y = paste0("PC2: ", pv[2], "%")) +
+    theme_bw()
+}
+
+for (s in studies) {
+  for (v in intersect(c("condition", "sex", "age", "pmd"), colnames(meta[[s]]))) {
+    p <- pca_plot(vst_list[[s]], s, v)
+    print(p)
+    ggsave(file.path(fig, paste0("QC_PCA_", s, "_", v, ".png")), p,
+           width = 6.5, height = 5, dpi = 300)
+  }
+}
+```
+
+## Sample correlation heatmap
+
+```{r}
+for (s in studies) {
+  cm  <- cor(assay(vst_list[[s]]))
+  ann <- meta[[s]][, c("condition", "sex")]
+  png(file.path(fig, paste0("QC_sample_correlation_", s, ".png")),
+      width = 2000, height = 1800, res = 300, type = "cairo")
+  pheatmap(cm, annotation_col = ann, annotation_row = ann, main = s)
+  dev.off()
+}
+```
+
+## Sex check: XIST vs. RPS4Y1
+
+```{r}
+ids <- c(XIST = "ENSG00000229807", RPS4Y1 = "ENSG00000129824",
+         TH = "ENSG00000180176", SLC6A3 = "ENSG00000142319", DDC = "ENSG00000132437",
+         GFAP = "ENSG00000131095", AQP4 = "ENSG00000171885", CD68 = "ENSG00000129226")
+
+get_gene <- function(mat, symbol) {
+  rn <- sub("\\..*$", "", rownames(mat))     # ignore version suffix if present
+  i  <- which(rn == ids[[symbol]])
+  if (length(i) == 0) { warning(symbol, " not found (filtered out or wrong ID)"); return(NULL) }
+  mat[i[1], ]
+}
+
+sex_df <- map_dfr(studies, function(s) {
+  m <- assay(vst_list[[s]])
+  tibble(study = s, sample = colnames(m),
+         XIST = get_gene(m, "XIST"), RPS4Y1 = get_gene(m, "RPS4Y1"),
+         sex_label = meta[[s]]$sex, condition = meta[[s]]$condition)
+})
+
+p_sex <- ggplot(sex_df, aes(XIST, RPS4Y1, colour = sex_label, shape = condition)) +
+  geom_point(size = 3) + facet_wrap(~ study, scales = "free") +
+  labs(x = "XIST (female marker, VST)", y = "RPS4Y1 (male marker, VST)") + theme_bw()
+p_sex
+ggsave(file.path(fig, "QC_sex_check.png"), p_sex, width = 9, height = 4.5, dpi = 300)
+```
+
+## Cell Type Markers
+
+```{r}
+mk <- c("TH", "SLC6A3", "DDC", "GFAP", "AQP4", "CD68")
+
+mk_df <- map_dfr(studies, function(s) {
+  m <- assay(vst_list[[s]])
+  map_dfr(mk, function(g) {
+    v <- get_gene(m, g)
+    if (is.null(v)) return(NULL)
+    tibble(study = s, gene = g, sample = names(v), expr = as.numeric(v),
+           condition = meta[[s]]$condition)
+  })
+}) %>% mutate(gene = factor(gene, levels = mk))
+
+p_mk <- ggplot(mk_df, aes(condition, expr, fill = condition)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.6) +
+  geom_jitter(width = 0.15, size = 1.8) +
+  facet_grid(study ~ gene, scales = "free_y") +
+  labs(y = "VST expression", x = NULL) +
+  theme_bw() + theme(legend.position = "none")
+p_mk
+ggsave(file.path(fig, "QC_celltype_markers.png"), p_mk, width = 12, height = 6, dpi = 300)
+
+mk_tests <- mk_df %>% group_by(study, gene) %>%
+  summarise(median_PD = median(expr[condition == "PD"]),
+            median_Control = median(expr[condition == "Control"]),
+            p_wilcoxon = tryCatch(wilcox.test(expr ~ condition)$p.value,
+                                  error = function(e) NA_real_), .groups = "drop")
+write_csv(mk_tests, file.path(tab, "QC_celltype_marker_tests.csv"))
+mk_tests
+```
+
+## Data Overview Table
+
+```{r}
+overview <- map_dfr(studies, function(s) {
+  m <- meta[[s]]
+  tibble(study = s, n_samples = nrow(m),
+         n_PD = sum(m$condition == "PD"), n_Control = sum(m$condition == "Control"),
+         n_female = sum(m$sex == "Female"), n_male = sum(m$sex == "Male"),
+         n_genes = nrow(gene_counts[[s]]), n_isoforms = nrow(iso_counts[[s]]),
+         median_lib_millions = round(median(colSums(gene_counts[[s]])) / 1e6, 1))
+})
+write_csv(overview, file.path(tab, "data_overview.csv"))
+overview
+```
