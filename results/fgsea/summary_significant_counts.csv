@@ -1,0 +1,5 @@
+analysis,cohort,tested,significant,sig_hallmark
+deseq2,GSE136666,4979,532,31
+deseq2,GSE168496,4970,325,11
+dexseq,GSE136666,4147,2,0
+dexseq,GSE168496,4235,0,0

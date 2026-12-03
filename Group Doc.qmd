@@ -4,6 +4,12 @@ format: html
 editor: visual
 ---
 
+```{r}
+select <- dplyr::select; filter <- dplyr::filter
+rename <- dplyr::rename; mutate <- dplyr::mutate
+summarise <- dplyr::summarise
+```
+
 ## Meta Table
 
 ```{r}
@@ -378,7 +384,7 @@ p_hist <- bind_rows(res_list, .id = "study") %>%
 p_hist
 ggsave(file.path(fig, "M2_pvalue_histograms.png"), p_hist, width = 9, height = 4, dpi = 300)
 
-map(res_list, ~ head(.x %>% select(symbol, baseMean, log2FC, pvalue, padj), 15))
+map(res_list, ~ head(.x %>% dplyr::select(symbol, baseMean, log2FC, pvalue, padj), 15))
 ```
 
 ## Volcano plots
@@ -418,10 +424,12 @@ for (s in studies) {
 ```{r}
 a <- res_list[["GSE168496"]]; b <- res_list[["GSE136666"]]
 both <- inner_join(
-  a %>% select(gene_id, symbol, lfc_a = log2FC, lfcs_a = log2FC_shrunk, z_a = stat, p_a = pvalue, padj_a = padj),
-  b %>% select(gene_id, lfc_b = log2FC, lfcs_b = log2FC_shrunk, z_b = stat, p_b = pvalue, padj_b = padj),
+  a %>% dplyr::select(gene_id, symbol, lfc_a = log2FC, lfcs_a = log2FC_shrunk,
+                      z_a = stat, p_a = pvalue, padj_a = padj),
+  b %>% dplyr::select(gene_id, lfc_b = log2FC, lfcs_b = log2FC_shrunk,
+                      z_b = stat, p_b = pvalue, padj_b = padj),
   by = "gene_id") %>%
-  filter(!is.na(z_a), !is.na(z_b))
+  dplyr::filter(!is.na(z_a), !is.na(z_b))
 nrow(both)    # genes tested in both cohorts
 
 # --- overlap of significant genes (FDR < 0.05, and nominal p < 0.05 as a looser view)
@@ -580,7 +588,7 @@ strip <- function(x) sub("\\..*$", "", x)
 iso2gene <- setNames(strip(isoform_info[[gene_col]]), strip(isoform_info[[tx_col]]))
 ```
 
-##  **DEXSeq function** (filters: count ≥ 10 and isoform fraction ≥ 0.05 in ≥ 3 samples; genes need ≥ 2 isoforms)
+## **DEXSeq function** (filters: count ≥ 10 and isoform fraction ≥ 0.05 in ≥ 3 samples; genes need ≥ 2 isoforms)
 
 ```{r}
 run_dexseq <- function(s, workers = 4) {
@@ -745,4 +753,628 @@ p <- ggplot(bar, aes(category, n, fill = category)) +
   theme_bw() + theme(legend.position = "none", axis.text.x = element_text(angle = 30, hjust = 1))
 print(p)
 ggsave(file.path(fig, "M3_gene_vs_isoform_bar.png"), p, width = 9, height = 5, dpi = 300)
+```
+
+## Converting results for Fgsea
+
+```{r}
+suppressPackageStartupMessages(library(tidyverse))
+
+fg_in <- file.path(proj, "results", "fgsea_input")
+dir.create(fg_in, recursive = TRUE, showWarnings = FALSE)
+
+for (s in studies) {
+
+  # ---- DESeq2 (Member 2): one row per gene -----------------------------
+  d2 <- res_list[[s]] |>
+    dplyr::transmute(gene = gene_id, symbol, log2FoldChange = log2FC, stat, pvalue, padj) |>
+    dplyr::filter(!is.na(gene), !is.na(stat))
+  write_csv(d2, file.path(fg_in, paste0("deseq2_", s, ".csv")))
+  message("deseq2 / ", s, ": ", nrow(d2), " genes")
+
+  # ---- DEXSeq (Member 3): -log10(min isoform p) per gene ---------------
+  f <- file.path(proj, "results", "member3", s,
+                 paste0(s, "_fgsea_ranks_DEXSeq_neglog10p_by_geneid.rds"))
+  if (file.exists(f)) {
+    r  <- readRDS(f)
+    dx <- tibble(gene = names(r), neglog10p = as.numeric(r)) |>
+      dplyr::filter(!is.na(gene), is.finite(neglog10p))
+    write_csv(dx, file.path(fg_in, paste0("dexseq_", s, ".csv")))
+    message("dexseq / ", s, ": ", nrow(dx), " genes")
+  } else {
+    warning("Member 3 rank file not found, skipping: ", f)
+  }
+}
+
+# Fisher/joint tables (Member 5) are not made here. Member 5 should write
+#   <fg_in>/joint_<study>.csv  with columns: gene, pvalue  (one row per gene)
+list.files(fg_in)
+```
+
+## packages, settings, gene sets fro fgsea
+
+```{r}
+suppressPackageStartupMessages({library(fgsea); library(msigdbr); library(tidyverse)})
+set.seed(42)
+
+fg_out <- file.path(proj, "results", "fgsea"); dir.create(fg_out, recursive = TRUE, showWarnings = FALSE)
+FDR <- 0.05; MIN_SIZE <- 15; MAX_SIZE <- 500
+
+get_msig <- function(coll, sub = NULL) {
+  tryCatch(msigdbr(species = "Homo sapiens", collection = coll, subcollection = sub),
+           error = function(e) msigdbr(species = "Homo sapiens", category = coll, subcategory = sub))
+}
+msig <- dplyr::bind_rows(get_msig("H"), get_msig("C5", "GO:BP"), get_msig("C5", "GO:MF"))
+
+pathways <- msig |>
+  dplyr::select(gs_name, gene = ensembl_gene) |>
+  dplyr::filter(!is.na(gene), gene != "") |>
+  dplyr::distinct() |>
+  (\(d) split(d$gene, d$gs_name))()
+length(pathways)   # number of gene sets
+```
+
+## ranked score vectors per cohort
+
+```{r}
+# DESeq2: Wald stat (has direction: positive = up in PD)
+rank_deseq2 <- function(s) {
+  d <- res_list[[s]] |> dplyr::filter(!is.na(stat))
+  setNames(d$stat, d$gene_id)
+}
+
+# DEXSeq: -log10(min isoform p) per gene from Member 3 (no direction)
+rank_dexseq <- function(s) {
+  readRDS(file.path(proj, "results", "member3", s, paste0(s, "_fgsea_ranks_DEXSeq_neglog10p_by_geneid.rds")))
+}
+
+rank_list <- list()
+for (s in studies) {
+  rank_list[[paste("deseq2", s)]] <- list(analysis = "deseq2", cohort = s, scores = rank_deseq2(s), type = "std")
+  rank_list[[paste("dexseq", s)]] <- list(analysis = "dexseq", cohort = s, scores = rank_dexseq(s), type = "pos")
+}
+sapply(rank_list, \(x) length(x$scores))   # genes per ranking
+```
+
+## Run Fgsea
+
+```{r}
+run_fgsea <- function(x) {
+  sc <- x$scores
+  sc <- sc[is.finite(sc) & !is.na(names(sc))]
+  sc <- sc[!duplicated(names(sc))]
+  message(x$analysis, " / ", x$cohort, ": ", length(sc), " genes, ",
+          round(mean(names(sc) %in% unlist(pathways)), 2), " found in gene sets")
+
+  res <- fgseaMultilevel(pathways = pathways, stats = sc, scoreType = x$type,
+                         minSize = MIN_SIZE, maxSize = MAX_SIZE) |>
+    as_tibble() |>
+    dplyr::arrange(padj) |>
+    dplyr::mutate(analysis = x$analysis, cohort = x$cohort,
+                  collection = dplyr::case_when(
+                    str_starts(pathway, "HALLMARK_") ~ "Hallmark",
+                    str_starts(pathway, "GOBP_")     ~ "GO_BP",
+                    str_starts(pathway, "GOMF_")     ~ "GO_MF",
+                    TRUE ~ "other"))
+
+  res |>
+    dplyr::mutate(leadingEdge = map_chr(leadingEdge, paste, collapse = ";")) |>
+    write_csv(file.path(fg_out, paste0("fgsea_", x$analysis, "_", x$cohort, ".csv")))
+  res
+}
+
+all_res <- map(rank_list, run_fgsea) |> dplyr::bind_rows()
+saveRDS(all_res, file.path(fg_out, "fgsea_all_results.rds"))
+
+summary_tab <- all_res |>
+  dplyr::group_by(analysis, cohort) |>
+  dplyr::summarise(tested = dplyr::n(),
+                   significant  = sum(padj < FDR, na.rm = TRUE),
+                   sig_hallmark = sum(padj < FDR & collection == "Hallmark", na.rm = TRUE),
+                   .groups = "drop")
+write_csv(summary_tab, file.path(fg_out, "summary_significant_counts.csv"))
+summary_tab
+```
+
+## top-pathway plots
+
+```{r}
+for (an in unique(all_res$analysis)) for (s in studies) {
+  top <- all_res |>
+    dplyr::filter(analysis == an, cohort == s, !is.na(padj)) |>
+    dplyr::slice_min(padj, n = 15, with_ties = FALSE)
+  p <- ggplot(top, aes(NES, reorder(str_trunc(pathway, 55), NES), fill = padj < FDR)) +
+    geom_col() +
+    scale_fill_manual(values = c(`TRUE` = "firebrick", `FALSE` = "grey70"), name = paste0("padj < ", FDR)) +
+    labs(y = NULL, title = paste("Top pathways:", an, s),
+         subtitle = if (an == "deseq2") "Ranked by DESeq2 stat: positive NES = up in PD"
+                    else "Ranked by -log10(p): NES = strength of enrichment, not up/down") +
+    theme_minimal(base_size = 10)
+  print(p)
+  ggsave(file.path(fg_out, paste0("top_", an, "_", s, ".png")), p, width = 9, height = 5, dpi = 200)
+}
+```
+
+## compare the two cohorts
+
+```{r}
+cA <- studies[1]; cB <- studies[2]
+for (an in unique(all_res$analysis)) {
+  a <- dplyr::filter(all_res, analysis == an, cohort == cA)
+  b <- dplyr::filter(all_res, analysis == an, cohort == cB)
+  cmp <- dplyr::inner_join(
+    dplyr::select(a, pathway, collection, NES_A = NES, padj_A = padj),
+    dplyr::select(b, pathway, NES_B = NES, padj_B = padj), by = "pathway") |>
+    dplyr::mutate(sig_A = padj_A < FDR, sig_B = padj_B < FDR,
+                  same_direction = sign(NES_A) == sign(NES_B),
+                  replicated = sig_A & sig_B & same_direction)
+
+  rho <- cor(cmp$NES_A, cmp$NES_B, method = "spearman", use = "complete.obs")
+  cat(an, ": shared =", nrow(cmp), "| rho =", round(rho, 3),
+      "| sig A =", sum(cmp$sig_A, na.rm = TRUE), "| sig B =", sum(cmp$sig_B, na.rm = TRUE),
+      "| replicated =", sum(cmp$replicated, na.rm = TRUE), "\n")
+  write_csv(dplyr::arrange(cmp, dplyr::desc(replicated), padj_A + padj_B),
+            file.path(fg_out, paste0("compare_", an, ".csv")))
+
+  p <- ggplot(cmp, aes(NES_A, NES_B)) +
+    geom_hline(yintercept = 0, colour = "grey80") + geom_vline(xintercept = 0, colour = "grey80") +
+    geom_point(aes(colour = dplyr::case_when(replicated ~ "significant in both",
+                                             sig_A | sig_B ~ "significant in one",
+                                             TRUE ~ "neither")), alpha = 0.5) +
+    scale_colour_manual(values = c("significant in both" = "firebrick",
+                                   "significant in one" = "orange", "neither" = "grey70"), name = NULL) +
+    labs(x = paste("NES", cA), y = paste("NES", cB),
+         title = paste("Pathway agreement between cohorts:", an),
+         subtitle = paste("Spearman rho =", round(rho, 2))) +
+    theme_minimal()
+  print(p)
+  ggsave(file.path(fg_out, paste0("compare_", an, ".png")), p, width = 6, height = 5, dpi = 200)
+}
+```
+
+## M5 Setup
+
+Packages, folders, helper functions. Reuses teammates' objects (res_list, dex_res, gene_map, pathways) or reloads them from their saved files. Edit string_file here for the network step.
+
+```{r}
+suppressPackageStartupMessages({
+  library(tidyverse); library(DEXSeq)
+  library(metap)      # sumlog(): Fisher's method (week 7)
+  library(metafor)    # rma(): effect-size meta-analysis (extra)
+  library(igraph); library(ggraph)
+  library(fgsea); library(msigdbr)
+})
+select <- dplyr::select; filter <- dplyr::filter; mutate <- dplyr::mutate
+summarise <- dplyr::summarise; rename <- dplyr::rename
+set.seed(42)
+
+# ---------------- paths: same structure as Members 1-4 ----------------
+if (!exists("proj")) proj <- "/net/pupil1/home/people/s263774/Projects/Group-12-"
+base   <- file.path(proj, "data", "processed")
+fig    <- file.path(proj, "results", "figures")
+tab    <- file.path(proj, "results", "tables")
+m5dir  <- file.path(proj, "results", "member5")
+fg_in  <- file.path(proj, "results", "fgsea_input")
+fg_out <- file.path(proj, "results", "fgsea")
+for (d in c(fig, tab, m5dir, fg_in, fg_out)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+studies <- c("GSE168496", "GSE136666"); A <- studies[1]; B <- studies[2]
+FDR <- 0.05
+
+# ---------------- EDIT for Part D: the course STRING network ----------------
+string_file  <- NA     # e.g. "/home/projects/22140/exam_data/<string file>.Rds"
+string_col_a <- NA     # NA = use the 1st column
+string_col_b <- NA     # NA = use the 2nd column
+string_score <- NA     # NA = use the first numeric column if there is one
+# ---------------------------------------------------------------------------
+
+summary_file <- file.path(m5dir, "m5_summary.txt")
+cat("Member 5 summary -", format(Sys.time()), "\n", file = summary_file)
+say <- function(...) {                       # print AND save to the summary file
+  txt <- paste0(...); message(txt)
+  cat(txt, "\n", file = summary_file, append = TRUE)
+}
+strip <- function(x) sub("\\..*$", "", x)
+
+# ---------------- reload teammates' results if not in memory ----------------
+if (!exists("res_list"))
+  res_list <- set_names(map(studies, ~ readRDS(file.path(base, paste0(.x, "_deseq2_results.rds")))), studies)
+if (!exists("dex_res"))
+  dex_res <- set_names(map(studies, ~ readRDS(file.path(proj, "results", "member3", .x,
+                                                        paste0(.x, "_dexseq_results.rds")))), studies)
+if (!exists("gene_map"))
+  gene_map <- bind_rows(map(res_list, ~ select(.x, gene_id, symbol))) |> distinct(gene_id, .keep_all = TRUE)
+sym_of <- function(id) {                     # Ensembl ID -> gene symbol for labels
+  s <- gene_map$symbol[match(id, gene_map$gene_id)]
+  ifelse(is.na(s) | s == "", id, s)
+}
+
+# Gene sets: reuse Member 4's (Hallmark + GO BP + GO MF, Ensembl IDs)
+if (!exists("pathways")) {
+  get_msig <- function(coll, sub = NULL)
+    tryCatch(msigdbr(species = "Homo sapiens", collection = coll, subcollection = sub),
+             error = function(e) msigdbr(species = "Homo sapiens", category = coll, subcategory = sub))
+  msig <- bind_rows(get_msig("H"), get_msig("C5", "GO:BP"), get_msig("C5", "GO:MF"))
+  pathways <- msig |> select(gs_name, gene = ensembl_gene) |> filter(!is.na(gene), gene != "") |>
+    distinct() |> (\(d) split(d$gene, d$gs_name))()
+}
+
+# fgsea with Member 4's settings (minSize 15, maxSize 500)
+m5_fgsea <- function(scores, type, label) {
+  sc <- scores[is.finite(scores) & !is.na(names(scores))]
+  sc <- sc[!duplicated(names(sc))]
+  res <- fgseaMultilevel(pathways = pathways, stats = sc, scoreType = type,
+                         minSize = 15, maxSize = 500) |>
+    as_tibble() |> arrange(padj) |> mutate(analysis = label)
+  res |> mutate(leadingEdge = map_chr(leadingEdge, paste, collapse = ";")) |>
+    write_csv(file.path(fg_out, paste0("fgsea_", label, ".csv")))
+  res
+}
+
+# Fisher's method vectorised over genes: X = -2 * sum(log p) ~ chi-square, df = 2k
+fisher_p <- function(...) {
+  P <- pmax(cbind(...), 1e-300)
+  pchisq(-2 * rowSums(log(P)), df = 2 * ncol(P), lower.tail = FALSE)
+}
+```
+
+## M5 Gene and isoform integration (Fisher's method)
+
+DEXSeq gives one p-value per isoform, so each gene gets its best isoform p, Sidak-corrected for its number of isoforms. This is combined with the DESeq2 p-value using Fisher's method (metap::sumlog), with BH FDR \< 0.05.
+
+```{r}
+# =====================================================================
+# Part A. Gene + isoform integration per cohort
+# =====================================================================
+# DEXSeq gives one p per ISOFORM; Fisher needs one per GENE. Take the best
+# isoform and Sidak-correct for the number of isoforms tested in that gene:
+# p_gene = 1 - (1 - min p)^n   (written with log1p/expm1 so tiny p don't become 0)
+dex_gene <- map(dex_res, function(dr) {
+  as.data.frame(dr[, c("groupID", "featureID", "pvalue")]) |> as_tibble() |>
+    filter(!is.na(pvalue)) |>
+    group_by(gene_id = strip(as.character(groupID))) |>
+    summarise(n_iso       = n(),
+              top_isoform = as.character(featureID)[which.min(pvalue)],
+              p_isoform   = -expm1(n_iso * log1p(-min(pvalue))),
+              .groups = "drop") |>
+    mutate(padj_isoform = p.adjust(p_isoform, "BH"))
+})
+
+joint <- imap(res_list, function(d2, s) {
+  d2 |> filter(!is.na(pvalue)) |>
+    select(gene_id, symbol, log2FC, lfcSE, pvalue, padj) |>
+    inner_join(dex_gene[[s]], by = "gene_id") |>       # genes tested at BOTH levels
+    mutate(p_joint    = fisher_p(pvalue, p_isoform),
+           padj_joint = p.adjust(p_joint, "BH"),
+           category = case_when(
+             coalesce(padj, 1) < FDR & padj_isoform < FDR ~ "Gene + isoform",
+             coalesce(padj, 1) < FDR                      ~ "Gene level only",
+             padj_isoform < FDR                           ~ "Isoform level only",
+             padj_joint < FDR                             ~ "Only after combining",
+             TRUE                                         ~ "Not significant")) |>
+    arrange(p_joint)
+})
+
+# sanity check: our vectorised Fisher == metap::sumlog (taught function)
+g1 <- joint[[A]][1, ]
+stopifnot(isTRUE(all.equal(fisher_p(g1$pvalue, g1$p_isoform),
+                           metap::sumlog(c(g1$pvalue, g1$p_isoform))$p)))
+
+cat_cols <- c("Gene + isoform" = "#7b3294", "Gene level only" = "#0571b0",
+              "Isoform level only" = "#ca0020", "Only after combining" = "#e66101",
+              "Not significant" = "grey80")
+
+say("\n=== PART A: gene + isoform integration (Fisher) ===")
+for (s in studies) {
+  j <- joint[[s]]
+  say(s, ": ", nrow(j), " genes tested at both levels")
+  cnt <- count(j, category)
+  for (i in seq_len(nrow(cnt))) say("   ", cnt$category[i], ": ", cnt$n[i])
+  top_new <- j |> filter(category == "Only after combining") |> slice_min(p_joint, n = 10)
+  if (nrow(top_new) > 0) say("   Top 'only after combining' genes: ", paste(top_new$symbol, collapse = ", "))
+
+  write_csv(j, file.path(tab, paste0("M5_joint_gene_isoform_", s, ".csv")))
+  write_csv(transmute(j, gene = gene_id, pvalue = p_joint),          # format Member 4 asked for
+            file.path(fg_in, paste0("joint_", s, ".csv")))
+
+  lab_df <- j |> filter(category != "Not significant") |> slice_min(p_joint, n = 10)
+  p <- ggplot(arrange(j, desc(category == "Not significant")),     # grey drawn first
+              aes(-log10(pvalue), -log10(p_isoform), colour = category)) +
+    geom_point(size = 0.9, alpha = 0.7) +
+    ggrepel::geom_text_repel(data = lab_df, aes(label = symbol), colour = "black",
+                             size = 2.8, show.legend = FALSE, max.overlaps = Inf) +
+    scale_colour_manual(values = cat_cols) +
+    labs(title = paste0(s, ": expression vs isoform-usage evidence per gene"),
+         subtitle = "Fisher's method combines both p-values into one joint p per gene",
+         x = "-log10 p, differential expression (DESeq2)",
+         y = "-log10 p, differential isoform usage (DEXSeq, Sidak per gene)",
+         colour = paste0("FDR < ", FDR)) +
+    theme_bw()
+  ggsave(file.path(fig, paste0("M5_gene_vs_isoform_fisher_", s, ".png")), p,
+         width = 7.5, height = 5.5, dpi = 300)
+}
+saveRDS(joint, file.path(m5dir, "m5_joint_results.rds"))
+```
+
+## M5 Gene set enrichment on joint p-values
+
+fgsea on -log10(joint p) with scoreType = 'pos' (week 7 approach), plus the gene sets that are only significant after combining.
+
+```{r}
+# fgsea on the joint p-values (-log10 p, scoreType 'pos', as in week 7)
+say("\nfgsea on joint gene+isoform p-values:")
+fg_joint <- map(studies, function(s) {
+  j <- joint[[s]]
+  m5_fgsea(setNames(-log10(pmax(j$p_joint, 1e-300)), j$gene_id), "pos", paste0("joint_", s)) |>
+    mutate(cohort = s)
+}) |> bind_rows()
+
+# pathways significant ONLY with the joint p (not in Member 4's DESeq2 or DEXSeq fgsea)
+prev <- if (exists("all_res")) all_res else {
+  f <- file.path(fg_out, "fgsea_all_results.rds"); if (file.exists(f)) readRDS(f) else NULL }
+for (s in studies) {
+  sig_joint <- fg_joint |> filter(cohort == s, padj < FDR) |> pull(pathway)
+  say("   ", s, ": ", length(sig_joint), " gene sets FDR<", FDR)
+  if (!is.null(prev)) {
+    sig_prev <- prev |> filter(cohort == s, padj < FDR) |> pull(pathway)
+    only <- setdiff(sig_joint, sig_prev)
+    say("   ", s, ": ", length(only), " gene sets significant ONLY after combining: ",
+        paste(head(only, 8), collapse = "; "))
+  }
+}
+```
+
+## M5 Fisher's method across cohorts
+
+The week 7 integration method applied across the two independent cohorts. Fold-change correlation and overlap are in Member 2's section.
+
+```{r}
+# =====================================================================
+# Part B. Fisher's method across the two cohorts
+# (Member 2 already did fold-change correlation + overlap; not repeated here)
+# =====================================================================
+cc <- inner_join(
+  res_list[[A]] |> filter(!is.na(pvalue)) |>
+    select(gene_id, symbol, lfc_A = log2FC, se_A = lfcSE, p_A = pvalue, padj_A = padj),
+  res_list[[B]] |> filter(!is.na(pvalue)) |>
+    select(gene_id, lfc_B = log2FC, se_B = lfcSE, p_B = pvalue, padj_B = padj),
+  by = "gene_id") |>
+  mutate(same_direction      = sign(lfc_A) == sign(lfc_B),
+         p_fisher_cohorts    = fisher_p(p_A, p_B),
+         padj_fisher_cohorts = p.adjust(p_fisher_cohorts, "BH"))
+
+cc_joint <- inner_join(select(joint[[A]], gene_id, symbol, pj_A = p_joint, lfc_A = log2FC),
+                       select(joint[[B]], gene_id, pj_B = p_joint, lfc_B = log2FC), by = "gene_id") |>
+  mutate(p_fisher = fisher_p(pj_A, pj_B), padj_fisher = p.adjust(p_fisher, "BH")) |>
+  arrange(p_fisher)
+
+say("\n=== PART B: Fisher across cohorts ===")
+say("Genes tested in both cohorts (DESeq2): ", nrow(cc))
+say("Fisher on DESeq2 p: ", sum(cc$padj_fisher_cohorts < FDR), " genes FDR<", FDR,
+    "; of these ", sum(cc$padj_fisher_cohorts < FDR & cc$same_direction),
+    " change in the same direction in both cohorts")
+say("Fisher on joint gene+isoform p: ", sum(cc_joint$padj_fisher < FDR), " genes FDR<", FDR,
+    " (", nrow(cc_joint), " genes tested at both levels in both cohorts)")
+write_csv(arrange(cc_joint, p_fisher), file.path(tab, "M5_cross_cohort_fisher_joint.csv"))
+```
+
+## M5 Effect-size meta-analysis (beyond the course)
+
+Random-effects meta-analysis (DerSimonian-Laird, checked against metafor::rma) of each gene's log2FC and SE. Unlike Fisher, this uses direction and effect size, and measures disagreement between cohorts.
+
+```{r}
+# =====================================================================
+# Part C. Effect-size meta-analysis (extra: "beyond the course")
+# Fisher = "significant somewhere", ignores direction. Here each cohort's
+# log2FC is weighted by its precision (1/SE^2) and combined into one effect.
+# Uses the UNSHRUNK log2FC and lfcSE from DESeq2 (shrunk SEs are not valid here).
+# =====================================================================
+cc <- cc |>
+  mutate(
+    wA = 1 / se_A^2, wB = 1 / se_B^2,
+    beta_FE = (wA * lfc_A + wB * lfc_B) / (wA + wB),                  # fixed effect
+    Q   = wA * (lfc_A - beta_FE)^2 + wB * (lfc_B - beta_FE)^2,        # disagreement
+    p_Q = pchisq(Q, df = 1, lower.tail = FALSE),
+    I2  = ifelse(Q > 0, pmax(0, (Q - 1) / Q), 0),
+    tau2  = pmax(0, (Q - 1) / ((wA + wB) - (wA^2 + wB^2) / (wA + wB))),  # DerSimonian-Laird
+    wA_RE = 1 / (se_A^2 + tau2), wB_RE = 1 / (se_B^2 + tau2),
+    beta_RE = (wA_RE * lfc_A + wB_RE * lfc_B) / (wA_RE + wB_RE),     # random effects
+    se_RE   = sqrt(1 / (wA_RE + wB_RE)),
+    z_RE    = beta_RE / se_RE,
+    p_RE    = 2 * pnorm(-abs(z_RE)),
+    padj_RE = p.adjust(p_RE, "BH"),
+    robust  = padj_RE < FDR & same_direction) |>
+  select(-wA, -wB, -wA_RE, -wB_RE) |>
+  arrange(p_RE)
+
+# check against metafor on the top gene
+m1 <- rma(yi = c(cc$lfc_A[1], cc$lfc_B[1]), sei = c(cc$se_A[1], cc$se_B[1]), method = "DL")
+say("\n=== PART C: effect-size meta-analysis ===")
+say("Matches metafor::rma (DerSimonian-Laird): ",
+    isTRUE(all.equal(as.numeric(m1$beta), cc$beta_RE[1], tolerance = 1e-6)))
+say("Robust genes (random-effects FDR<", FDR, " and same direction): ", sum(cc$robust),
+    " (", sum(cc$robust & cc$beta_RE > 0), " up, ", sum(cc$robust & cc$beta_RE < 0), " down in PD)")
+say("Top robust genes: ", paste(head(cc$symbol[cc$robust], 15), collapse = ", "))
+say("Genes where cohorts significantly disagree (heterogeneity p<0.05): ", sum(cc$p_Q < 0.05))
+for (g in c("SNCA", "LRRK2", "PRKN", "PINK1", "GBA1")) {
+  r <- filter(cc, symbol == g)
+  if (nrow(r) == 1) say("   ", g, ": combined log2FC = ", round(r$beta_RE, 2),
+                        ", p = ", signif(r$p_RE, 2), ", FDR = ", signif(r$padj_RE, 2))
+}
+write_csv(cc, file.path(tab, "M5_meta_analysis_cross_cohort.csv"))
+saveRDS(cc, file.path(m5dir, "m5_meta_analysis.rds"))
+```
+
+## M5 Forest plot of top robust genes
+
+```{r}
+# forest plot of the top 10 robust genes (fall back to top 10 by p if none pass)
+top_f <- if (sum(cc$robust) > 0) head(filter(cc, robust), 10) else head(cc, 10)
+forest_df <- bind_rows(
+  transmute(top_f, symbol, study = A,          est = lfc_A,   se = se_A),
+  transmute(top_f, symbol, study = B,          est = lfc_B,   se = se_B),
+  transmute(top_f, symbol, study = "Combined", est = beta_RE, se = se_RE)) |>
+  mutate(symbol = factor(symbol, unique(top_f$symbol)),
+         study  = factor(study, c(A, B, "Combined")))
+p_forest <- ggplot(forest_df, aes(est, study, colour = study)) +
+  geom_vline(xintercept = 0, linetype = 2) +
+  geom_pointrange(aes(xmin = est - 1.96 * se, xmax = est + 1.96 * se)) +
+  facet_wrap(~ symbol, ncol = 2, scales = "free_x") +
+  scale_colour_manual(values = c("#0571b0", "#4dac26", "black")) +
+  labs(title = if (sum(cc$robust) > 0) "Top robust PD genes across cohorts"
+               else "Top genes by meta-analysis p (none passed FDR)",
+       subtitle = "Per-cohort and combined (random-effects) log2FC with 95% CI",
+       x = "log2 fold change PD vs Control", y = NULL, colour = NULL) +
+  theme_bw() + theme(legend.position = "bottom")
+ggsave(file.path(fig, "M5_meta_forest_top_genes.png"), p_forest, width = 8, height = 9, dpi = 300)
+```
+
+## M5 Gene set enrichment on the meta-analysis
+
+Direction-aware fgsea ranked by the meta-analysis z-score: positive NES = up in PD consistently across cohorts.
+
+```{r}
+# fgsea on the combined effect: direction-aware (positive NES = up in PD in both cohorts)
+fg_meta <- m5_fgsea(setNames(cc$z_RE, cc$gene_id), "std", "meta_analysis")
+say("fgsea on combined effect: ", sum(fg_meta$padj < FDR), " gene sets FDR<", FDR,
+    "; top up: ", paste(head(fg_meta$pathway[fg_meta$padj < FDR & fg_meta$NES > 0], 4), collapse = "; "),
+    "; top down: ", paste(head(fg_meta$pathway[fg_meta$padj < FDR & fg_meta$NES < 0], 4), collapse = "; "))
+
+top_meta <- fg_meta |> filter(!is.na(padj)) |> slice_min(padj, n = 15, with_ties = FALSE)
+p_meta_gs <- ggplot(top_meta, aes(NES, reorder(str_trunc(pathway, 55), NES), fill = padj < FDR)) +
+  geom_col() +
+  scale_fill_manual(values = c(`TRUE` = "firebrick", `FALSE` = "grey70"), name = paste0("padj < ", FDR)) +
+  labs(y = NULL, title = "Pathways shifted consistently in both cohorts",
+       subtitle = "fgsea ranked by meta-analysis z: positive NES = up in PD") +
+  theme_minimal(base_size = 10)
+ggsave(file.path(fig, "M5_meta_fgsea_top.png"), p_meta_gs, width = 9, height = 5, dpi = 300)
+```
+
+## M5 Network: virtual pulldown, clustering and module function
+
+Seeds = robust cross-cohort genes. Pulldown on STRING keeps partners linking at least 2 seeds; Louvain clustering; each module tested for over-representation with fgsea::fora.
+
+```{r}
+# =====================================================================
+# Part D. Virtual pulldown on STRING + clustering + module function
+# =====================================================================
+if (is.na(string_file)) {
+  message("\n>>> Part D skipped: set string_file at the top. Candidates in the course folder:")
+  print(list.files("/home/projects/22140/exam_data/"))
+  message("Course functions that might load the network:")
+  print(grep("string|network|ppi|interact|pulldown", ls(globalenv()), ignore.case = TRUE, value = TRUE))
+} else {
+  net <- as.data.frame(readRDS(string_file))
+  print(head(net))
+  ca <- if (is.na(string_col_a)) names(net)[1] else string_col_a
+  cb <- if (is.na(string_col_b)) names(net)[2] else string_col_b
+  sc_col <- if (is.na(string_score)) names(net)[sapply(net, is.numeric)][1] else string_score
+  edges <- tibble(a = strip(as.character(net[[ca]])), b = strip(as.character(net[[cb]])))
+  if (!is.na(sc_col)) edges$weight <- net[[sc_col]]
+
+  # Does STRING use Ensembl gene IDs or symbols? Match whichever fits.
+  net_nodes <- unique(c(edges$a, edges$b))
+  if (mean(cc$gene_id %in% net_nodes) > 0.2) {
+    cc$node <- cc$gene_id; node_type <- "Ensembl gene ID"
+  } else if (mean(cc$symbol %in% net_nodes) > 0.2) {
+    cc$node <- cc$symbol;  node_type <- "gene symbol"
+  } else stop("STRING IDs match neither our Ensembl IDs nor symbols. Example STRING IDs: ",
+              paste(head(net_nodes, 3), collapse = ", "))
+  say("\n=== PART D: network ===")
+  say("STRING matched on ", node_type, "; ", round(100 * mean(cc$node %in% net_nodes)),
+      "% of tested genes are in the network")
+
+  g_full <- graph_from_data_frame(edges, directed = FALSE) |> simplify(edge.attr.comb = "max")
+
+  # Seeds = robust cross-cohort genes (top 150). Too few -> top 100 by meta p (say so!)
+  seed_tbl <- cc |> filter(robust, node %in% V(g_full)$name) |> head(150)
+  seed_type <- "robust cross-cohort PD genes"
+  if (nrow(seed_tbl) < 15) {
+    seed_tbl  <- cc |> filter(node %in% V(g_full)$name) |> head(100)
+    seed_type <- "top 100 genes by meta-analysis p (exploratory: too few passed FDR)"
+  }
+  seeds <- unique(seed_tbl$node)
+  say("Seeds: ", length(seeds), " ", seed_type)
+
+  # Pulldown: seeds + STRING partners that touch >= 2 seeds (max 50 partners)
+  nb <- adjacent_vertices(g_full, seeds)
+  nb_count <- table(unlist(lapply(nb, function(v) v$name)))
+  nb_count <- nb_count[!names(nb_count) %in% seeds & nb_count >= 2]
+  linkers <- names(sort(nb_count, decreasing = TRUE))[seq_len(min(50, length(nb_count)))]
+
+  g <- induced_subgraph(g_full, c(seeds, linkers))
+  g <- delete_vertices(g, which(degree(g) == 0))
+  comp <- components(g)
+  g <- induced_subgraph(g, V(g)[comp$membership %in% which(comp$csize >= 3)])
+  say("Pulldown network: ", vcount(g), " genes (", sum(V(g)$name %in% seeds), " seeds + ",
+      sum(!V(g)$name %in% seeds), " partners), ", ecount(g), " interactions")
+
+  cl <- cluster_louvain(g)        # uses edge 'weight' (STRING score) if present
+  V(g)$cluster <- as.character(membership(cl))
+  say("Louvain modules: ", length(unique(V(g)$cluster)), ", modularity = ", round(modularity(cl), 3))
+
+  # module function: over-representation (fgsea::fora) vs all tested genes in STRING
+  to_ens <- function(nodes) {
+    if (node_type == "Ensembl gene ID") nodes
+    else na.omit(gene_map$gene_id[match(nodes, gene_map$symbol)])
+  }
+  universe <- cc$gene_id[cc$node %in% V(g_full)$name]
+  modules  <- split(V(g)$name, V(g)$cluster)
+  modules  <- modules[lengths(modules) >= 5]
+  mod_go <- imap_dfr(modules, function(nodes, k) {
+    fora(pathways = pathways, genes = intersect(to_ens(nodes), universe), universe = universe,
+         minSize = 10, maxSize = 500) |>
+      as_tibble() |> mutate(module = k, module_size = length(nodes)) |>
+      select(module, module_size, pathway, overlap, size, pval, padj)
+  })
+  top_go <- mod_go |> filter(padj < FDR) |> group_by(module) |> slice_min(pval, n = 3) |> ungroup()
+  write_csv(mod_go, file.path(tab, "M5_network_module_enrichment_all.csv"))
+  write_csv(top_go, file.path(tab, "M5_network_module_top_terms.csv"))
+  write_csv(tibble(node = V(g)$name, symbol = if (node_type == "gene symbol") V(g)$name else sym_of(V(g)$name),
+                   module = V(g)$cluster, seed = V(g)$name %in% seeds, degree = degree(g)),
+            file.path(tab, "M5_network_modules_genes.csv"))
+  for (k in names(modules)) {
+    t3 <- filter(top_go, module == k)
+    say("   Module ", k, " (", length(modules[[k]]), " genes): ",
+        if (nrow(t3) == 0) "no enriched term at FDR<0.05" else paste(t3$pathway, collapse = "; "))
+  }
+
+  # plot
+  best <- top_go |> group_by(module) |> slice_min(pval, n = 1, with_ties = FALSE) |> ungroup()
+  nice <- function(x) tolower(gsub("_", " ", sub("^(GOBP|GOMF|HALLMARK)_", "", x)))
+  mod_name <- setNames(paste0("M", best$module, ": ", str_trunc(nice(best$pathway), 40)), best$module)
+  V(g)$module_label <- ifelse(V(g)$cluster %in% names(mod_name), mod_name[V(g)$cluster],
+                              ifelse(V(g)$cluster %in% names(modules),
+                                     paste0("M", V(g)$cluster, ": no enriched term"), "small modules"))
+  dir_of <- setNames(sign(cc$beta_RE), cc$node)
+  V(g)$type <- ifelse(!V(g)$name %in% seeds, "STRING partner",
+                      ifelse(dir_of[V(g)$name] > 0, "Up in PD", "Down in PD"))
+  V(g)$sym  <- if (node_type == "gene symbol") V(g)$name else sym_of(V(g)$name)
+  seed_rank <- match(V(g)$name, seeds)
+  V(g)$label <- ifelse((!is.na(seed_rank) & seed_rank <= 30) | degree(g) >= quantile(degree(g), 0.95),
+                       V(g)$sym, "")
+
+  p_net <- ggraph(g, layout = "fr") +
+    geom_edge_link(alpha = 0.12, colour = "grey40") +
+    geom_node_point(aes(colour = module_label, shape = type), size = 2.8) +
+    geom_node_text(aes(label = label), repel = TRUE, size = 2.6, max.overlaps = 40) +
+    scale_shape_manual(values = c("Up in PD" = 17, "Down in PD" = 15, "STRING partner" = 1)) +
+    labs(title = "Virtual pulldown of PD genes on the STRING network",
+         subtitle = paste0(vcount(g), " genes, Louvain modules coloured by top enriched term"),
+         colour = "Module", shape = NULL) +
+    theme_void() + theme(legend.text = element_text(size = 7))
+  ggsave(file.path(fig, "M5_network_pulldown.png"), p_net, width = 12, height = 8, dpi = 300)
+  saveRDS(list(graph = g, clustering = cl, module_enrichment = mod_go),
+          file.path(m5dir, "m5_network.rds"))
+}
+
+say("\nDone. Figures in results/figures (M5_*), tables in results/tables (M5_*).")
+```
+
+## M5 Check
+
+```{r}
+list.files(file.path(proj, "results", "figures"), pattern = "^M5_")
+list.files(file.path(proj, "results", "tables"), pattern = "^M5_")
+cat(readLines(file.path(proj, "results", "member5", "m5_summary.txt")), sep = "\n")
 ```
