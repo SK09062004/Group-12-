@@ -4,6 +4,12 @@ format: html
 editor: visual
 ---
 
+```{r}
+select <- dplyr::select; filter <- dplyr::filter
+rename <- dplyr::rename; mutate <- dplyr::mutate
+summarise <- dplyr::summarise
+```
+
 ## Meta Table
 
 ```{r}
@@ -378,7 +384,7 @@ p_hist <- bind_rows(res_list, .id = "study") %>%
 p_hist
 ggsave(file.path(fig, "M2_pvalue_histograms.png"), p_hist, width = 9, height = 4, dpi = 300)
 
-map(res_list, ~ head(.x %>% select(symbol, baseMean, log2FC, pvalue, padj), 15))
+map(res_list, ~ head(.x %>% dplyr::select(symbol, baseMean, log2FC, pvalue, padj), 15))
 ```
 
 ## Volcano plots
@@ -418,10 +424,12 @@ for (s in studies) {
 ```{r}
 a <- res_list[["GSE168496"]]; b <- res_list[["GSE136666"]]
 both <- inner_join(
-  a %>% select(gene_id, symbol, lfc_a = log2FC, lfcs_a = log2FC_shrunk, z_a = stat, p_a = pvalue, padj_a = padj),
-  b %>% select(gene_id, lfc_b = log2FC, lfcs_b = log2FC_shrunk, z_b = stat, p_b = pvalue, padj_b = padj),
+  a %>% dplyr::select(gene_id, symbol, lfc_a = log2FC, lfcs_a = log2FC_shrunk,
+                      z_a = stat, p_a = pvalue, padj_a = padj),
+  b %>% dplyr::select(gene_id, lfc_b = log2FC, lfcs_b = log2FC_shrunk,
+                      z_b = stat, p_b = pvalue, padj_b = padj),
   by = "gene_id") %>%
-  filter(!is.na(z_a), !is.na(z_b))
+  dplyr::filter(!is.na(z_a), !is.na(z_b))
 nrow(both)    # genes tested in both cohorts
 
 # --- overlap of significant genes (FDR < 0.05, and nominal p < 0.05 as a looser view)
@@ -580,7 +588,7 @@ strip <- function(x) sub("\\..*$", "", x)
 iso2gene <- setNames(strip(isoform_info[[gene_col]]), strip(isoform_info[[tx_col]]))
 ```
 
-##  **DEXSeq function** (filters: count ≥ 10 and isoform fraction ≥ 0.05 in ≥ 3 samples; genes need ≥ 2 isoforms)
+## **DEXSeq function** (filters: count ≥ 10 and isoform fraction ≥ 0.05 in ≥ 3 samples; genes need ≥ 2 isoforms)
 
 ```{r}
 run_dexseq <- function(s, workers = 4) {
@@ -745,4 +753,181 @@ p <- ggplot(bar, aes(category, n, fill = category)) +
   theme_bw() + theme(legend.position = "none", axis.text.x = element_text(angle = 30, hjust = 1))
 print(p)
 ggsave(file.path(fig, "M3_gene_vs_isoform_bar.png"), p, width = 9, height = 5, dpi = 300)
+```
+
+## Converting results for Fgsea
+
+```{r}
+suppressPackageStartupMessages(library(tidyverse))
+
+fg_in <- file.path(proj, "results", "fgsea_input")
+dir.create(fg_in, recursive = TRUE, showWarnings = FALSE)
+
+for (s in studies) {
+
+  # ---- DESeq2 (Member 2): one row per gene -----------------------------
+  d2 <- res_list[[s]] |>
+    dplyr::transmute(gene = gene_id, symbol, log2FoldChange = log2FC, stat, pvalue, padj) |>
+    dplyr::filter(!is.na(gene), !is.na(stat))
+  write_csv(d2, file.path(fg_in, paste0("deseq2_", s, ".csv")))
+  message("deseq2 / ", s, ": ", nrow(d2), " genes")
+
+  # ---- DEXSeq (Member 3): -log10(min isoform p) per gene ---------------
+  f <- file.path(proj, "results", "member3", s,
+                 paste0(s, "_fgsea_ranks_DEXSeq_neglog10p_by_geneid.rds"))
+  if (file.exists(f)) {
+    r  <- readRDS(f)
+    dx <- tibble(gene = names(r), neglog10p = as.numeric(r)) |>
+      dplyr::filter(!is.na(gene), is.finite(neglog10p))
+    write_csv(dx, file.path(fg_in, paste0("dexseq_", s, ".csv")))
+    message("dexseq / ", s, ": ", nrow(dx), " genes")
+  } else {
+    warning("Member 3 rank file not found, skipping: ", f)
+  }
+}
+
+# Fisher/joint tables (Member 5) are not made here. Member 5 should write
+#   <fg_in>/joint_<study>.csv  with columns: gene, pvalue  (one row per gene)
+list.files(fg_in)
+```
+
+## packages, settings, gene sets fro fgsea
+
+```{r}
+suppressPackageStartupMessages({library(fgsea); library(msigdbr); library(tidyverse)})
+set.seed(42)
+
+fg_out <- file.path(proj, "results", "fgsea"); dir.create(fg_out, recursive = TRUE, showWarnings = FALSE)
+FDR <- 0.05; MIN_SIZE <- 15; MAX_SIZE <- 500
+
+get_msig <- function(coll, sub = NULL) {
+  tryCatch(msigdbr(species = "Homo sapiens", collection = coll, subcollection = sub),
+           error = function(e) msigdbr(species = "Homo sapiens", category = coll, subcategory = sub))
+}
+msig <- dplyr::bind_rows(get_msig("H"), get_msig("C5", "GO:BP"), get_msig("C5", "GO:MF"))
+
+pathways <- msig |>
+  dplyr::select(gs_name, gene = ensembl_gene) |>
+  dplyr::filter(!is.na(gene), gene != "") |>
+  dplyr::distinct() |>
+  (\(d) split(d$gene, d$gs_name))()
+length(pathways)   # number of gene sets
+```
+
+##  ranked score vectors per cohort
+
+```{r}
+# DESeq2: Wald stat (has direction: positive = up in PD)
+rank_deseq2 <- function(s) {
+  d <- res_list[[s]] |> dplyr::filter(!is.na(stat))
+  setNames(d$stat, d$gene_id)
+}
+
+# DEXSeq: -log10(min isoform p) per gene from Member 3 (no direction)
+rank_dexseq <- function(s) {
+  readRDS(file.path(proj, "results", "member3", s, paste0(s, "_fgsea_ranks_DEXSeq_neglog10p_by_geneid.rds")))
+}
+
+rank_list <- list()
+for (s in studies) {
+  rank_list[[paste("deseq2", s)]] <- list(analysis = "deseq2", cohort = s, scores = rank_deseq2(s), type = "std")
+  rank_list[[paste("dexseq", s)]] <- list(analysis = "dexseq", cohort = s, scores = rank_dexseq(s), type = "pos")
+}
+sapply(rank_list, \(x) length(x$scores))   # genes per ranking
+```
+
+## Run Fgsea
+
+```{r}
+run_fgsea <- function(x) {
+  sc <- x$scores
+  sc <- sc[is.finite(sc) & !is.na(names(sc))]
+  sc <- sc[!duplicated(names(sc))]
+  message(x$analysis, " / ", x$cohort, ": ", length(sc), " genes, ",
+          round(mean(names(sc) %in% unlist(pathways)), 2), " found in gene sets")
+
+  res <- fgseaMultilevel(pathways = pathways, stats = sc, scoreType = x$type,
+                         minSize = MIN_SIZE, maxSize = MAX_SIZE) |>
+    as_tibble() |>
+    dplyr::arrange(padj) |>
+    dplyr::mutate(analysis = x$analysis, cohort = x$cohort,
+                  collection = dplyr::case_when(
+                    str_starts(pathway, "HALLMARK_") ~ "Hallmark",
+                    str_starts(pathway, "GOBP_")     ~ "GO_BP",
+                    str_starts(pathway, "GOMF_")     ~ "GO_MF",
+                    TRUE ~ "other"))
+
+  res |>
+    dplyr::mutate(leadingEdge = map_chr(leadingEdge, paste, collapse = ";")) |>
+    write_csv(file.path(fg_out, paste0("fgsea_", x$analysis, "_", x$cohort, ".csv")))
+  res
+}
+
+all_res <- map(rank_list, run_fgsea) |> dplyr::bind_rows()
+saveRDS(all_res, file.path(fg_out, "fgsea_all_results.rds"))
+
+summary_tab <- all_res |>
+  dplyr::group_by(analysis, cohort) |>
+  dplyr::summarise(tested = dplyr::n(),
+                   significant  = sum(padj < FDR, na.rm = TRUE),
+                   sig_hallmark = sum(padj < FDR & collection == "Hallmark", na.rm = TRUE),
+                   .groups = "drop")
+write_csv(summary_tab, file.path(fg_out, "summary_significant_counts.csv"))
+summary_tab
+```
+
+## top-pathway plots
+
+```{r}
+for (an in unique(all_res$analysis)) for (s in studies) {
+  top <- all_res |>
+    dplyr::filter(analysis == an, cohort == s, !is.na(padj)) |>
+    dplyr::slice_min(padj, n = 15, with_ties = FALSE)
+  p <- ggplot(top, aes(NES, reorder(str_trunc(pathway, 55), NES), fill = padj < FDR)) +
+    geom_col() +
+    scale_fill_manual(values = c(`TRUE` = "firebrick", `FALSE` = "grey70"), name = paste0("padj < ", FDR)) +
+    labs(y = NULL, title = paste("Top pathways:", an, s),
+         subtitle = if (an == "deseq2") "Ranked by DESeq2 stat: positive NES = up in PD"
+                    else "Ranked by -log10(p): NES = strength of enrichment, not up/down") +
+    theme_minimal(base_size = 10)
+  print(p)
+  ggsave(file.path(fg_out, paste0("top_", an, "_", s, ".png")), p, width = 9, height = 5, dpi = 200)
+}
+```
+
+## compare the two cohorts
+
+```{r}
+cA <- studies[1]; cB <- studies[2]
+for (an in unique(all_res$analysis)) {
+  a <- dplyr::filter(all_res, analysis == an, cohort == cA)
+  b <- dplyr::filter(all_res, analysis == an, cohort == cB)
+  cmp <- dplyr::inner_join(
+    dplyr::select(a, pathway, collection, NES_A = NES, padj_A = padj),
+    dplyr::select(b, pathway, NES_B = NES, padj_B = padj), by = "pathway") |>
+    dplyr::mutate(sig_A = padj_A < FDR, sig_B = padj_B < FDR,
+                  same_direction = sign(NES_A) == sign(NES_B),
+                  replicated = sig_A & sig_B & same_direction)
+
+  rho <- cor(cmp$NES_A, cmp$NES_B, method = "spearman", use = "complete.obs")
+  cat(an, ": shared =", nrow(cmp), "| rho =", round(rho, 3),
+      "| sig A =", sum(cmp$sig_A, na.rm = TRUE), "| sig B =", sum(cmp$sig_B, na.rm = TRUE),
+      "| replicated =", sum(cmp$replicated, na.rm = TRUE), "\n")
+  write_csv(dplyr::arrange(cmp, dplyr::desc(replicated), padj_A + padj_B),
+            file.path(fg_out, paste0("compare_", an, ".csv")))
+
+  p <- ggplot(cmp, aes(NES_A, NES_B)) +
+    geom_hline(yintercept = 0, colour = "grey80") + geom_vline(xintercept = 0, colour = "grey80") +
+    geom_point(aes(colour = dplyr::case_when(replicated ~ "significant in both",
+                                             sig_A | sig_B ~ "significant in one",
+                                             TRUE ~ "neither")), alpha = 0.5) +
+    scale_colour_manual(values = c("significant in both" = "firebrick",
+                                   "significant in one" = "orange", "neither" = "grey70"), name = NULL) +
+    labs(x = paste("NES", cA), y = paste("NES", cB),
+         title = paste("Pathway agreement between cohorts:", an),
+         subtitle = paste("Spearman rho =", round(rho, 2))) +
+    theme_minimal()
+  print(p)
+  ggsave(file.path(fg_out, paste0("compare_", an, ".png")), p, width = 6, height = 5, dpi = 200)
+}
 ```
