@@ -247,3 +247,314 @@ overview <- map_dfr(studies, function(s) {
 write_csv(overview, file.path(tab, "data_overview.csv"))
 overview
 ```
+
+## M2 Setup
+
+```{r}
+library(tidyverse); library(DESeq2)
+has_ggrepel <- requireNamespace("ggrepel", quietly = TRUE)
+if (has_ggrepel) library(ggrepel)
+
+strip_ver <- function(x) sub("\\..*$", "", x)   # same convention as Member 1's get_gene()
+
+# Ensembl ID -> gene symbol lookup from the course isoform info table
+colnames(isoInfo)                                # check the column names once
+gene_col <- intersect(c("gene_id", "ensembl_gene_id"), colnames(isoInfo))[1]
+sym_col  <- intersect(c("gene_name", "external_gene_name", "gene_symbol", "symbol"),
+                      colnames(isoInfo))[1]
+if (is.na(gene_col) || is.na(sym_col)) {
+  warning("Could not find gene id / symbol columns in isoInfo; using Ensembl IDs as labels. ",
+          "Edit gene_col / sym_col above.")
+  gene_map <- tibble(gene_id = character(), symbol = character())
+} else {
+  gene_map <- isoInfo %>%
+    transmute(gene_id = strip_ver(.data[[gene_col]]), symbol = .data[[sym_col]]) %>%
+    distinct(gene_id, .keep_all = TRUE)
+}
+```
+
+## Choose the DESeq2 design
+
+Rule agreed in the plan: GSE136666 uses `~ sex + condition`. GSE168496 starts with `~ sex + condition`; age and post-mortem delay are added only if they are associated with the leading PCs (PC1 or PC2, p \< 0.05). Condition is always the last term.
+
+```{r}
+m168 <- meta[["GSE168496"]]
+mat  <- assay(vst_list[["GSE168496"]])
+top  <- order(apply(mat, 1, var), decreasing = TRUE)[1:500]     # same idea as plotPCA (top 500 genes)
+pcs  <- prcomp(t(mat[top, ]))
+pct  <- round(100 * summary(pcs)$importance[2, 1:5], 1)
+pct                                                              # % variance for PC1-PC5
+
+pc_assoc <- expand_grid(variable = c("age", "pmd", "sex", "condition"),
+                        PC = paste0("PC", 1:5)) %>%
+  rowwise() %>%
+  mutate(p = {
+    y <- pcs$x[, PC]; x <- m168[[variable]]
+    if (is.numeric(x)) cor.test(x, y)$p.value else anova(lm(y ~ x))$`Pr(>F)`[1]
+  }) %>%
+  ungroup() %>%
+  mutate(p = signif(p, 3))
+
+pc_assoc %>% pivot_wider(names_from = PC, values_from = p)      # table for the slide
+write_csv(pc_assoc, file.path(tab, "M2_GSE168496_PC_covariate_association.csv"))
+
+extra_covars <- pc_assoc %>%
+  filter(variable %in% c("age", "pmd"), PC %in% c("PC1", "PC2"), p < 0.05) %>%
+  pull(variable) %>% unique()
+# extra_covars <- character(0)          # <- manual override if the group decides otherwise
+extra_covars
+
+designs <- list(
+  GSE168496 = reformulate(c(extra_covars, "sex", "condition")),
+  GSE136666 = ~ sex + condition
+)
+designs
+
+# scale numeric covariates (only used if they entered the design)
+meta_de <- meta
+meta_de[["GSE168496"]] <- meta_de[["GSE168496"]] %>%
+  mutate(age = as.numeric(scale(age)), pmd = as.numeric(scale(pmd)))
+```
+
+## Run DESeq2 on both cohorts
+
+```{r}
+alpha <- 0.05
+dds_list <- list(); res_list <- list()
+
+for (s in studies) {
+  cts <- round(gene_counts[[s]]); storage.mode(cts) <- "integer"
+  keep <- rowSums(cts >= 10) >= 4                        # same filter as the QC step
+  message(s, ": ", sum(keep), " genes tested, design = ", deparse(designs[[s]]))
+
+  dds <- DESeqDataSetFromMatrix(cts[keep, ], colData = meta_de[[s]], design = designs[[s]])
+  dds <- DESeq(dds)
+  stopifnot("condition_PD_vs_Control" %in% resultsNames(dds))
+
+  res <- results(dds, contrast = c("condition", "PD", "Control"), alpha = alpha)
+  shr <- tryCatch(
+    lfcShrink(dds, coef = "condition_PD_vs_Control", type = "apeglm", res = res),
+    error = function(e) {
+      message("apeglm unavailable/failed, using type = 'normal'")
+      lfcShrink(dds, coef = "condition_PD_vs_Control", type = "normal")
+    })
+
+  dds_list[[s]] <- dds
+  res_list[[s]] <- tibble(
+    gene_id = strip_ver(rownames(res)),
+    baseMean = res$baseMean, log2FC = res$log2FoldChange, lfcSE = res$lfcSE,
+    stat = res$stat, pvalue = res$pvalue, padj = res$padj,
+    log2FC_shrunk = shr$log2FoldChange) %>%
+    left_join(gene_map, by = "gene_id") %>%
+    mutate(symbol = coalesce(na_if(symbol, ""), gene_id)) %>%
+    relocate(symbol, .after = gene_id) %>%
+    arrange(pvalue)
+}
+
+# Save for Members 4 and 5 (stat = DESeq2 Wald statistic for fgsea; pvalue for Fisher/meta)
+for (s in studies) {
+  saveRDS(res_list[[s]], file.path(base, paste0(s, "_deseq2_results.rds")))
+  saveRDS(dds_list[[s]], file.path(base, paste0(s, "_deseq2_dds.rds")))
+  write_csv(res_list[[s]], file.path(tab, paste0("M2_DESeq2_", s, ".csv")))
+}
+
+deg_summary <- map_dfr(studies, function(s) {
+  r <- res_list[[s]]
+  tibble(study = s, design = deparse(designs[[s]]), genes_tested = nrow(r),
+         up_FDR05   = sum(r$padj < 0.05 & r$log2FC > 0, na.rm = TRUE),
+         down_FDR05 = sum(r$padj < 0.05 & r$log2FC < 0, na.rm = TRUE),
+         nominal_p05 = sum(r$pvalue < 0.05, na.rm = TRUE))
+})
+write_csv(deg_summary, file.path(tab, "M2_DESeq2_summary.csv"))
+deg_summary
+```
+
+```{r}
+# model checks: p-value histograms and top hits
+p_hist <- bind_rows(res_list, .id = "study") %>%
+  filter(!is.na(pvalue)) %>%
+  ggplot(aes(pvalue)) + geom_histogram(bins = 40, boundary = 0, fill = "grey60", colour = "white") +
+  facet_wrap(~ study, scales = "free_y") + theme_bw() + labs(x = "Raw p-value", y = "Genes")
+p_hist
+ggsave(file.path(fig, "M2_pvalue_histograms.png"), p_hist, width = 9, height = 4, dpi = 300)
+
+map(res_list, ~ head(.x %>% select(symbol, baseMean, log2FC, pvalue, padj), 15))
+```
+
+## Volcano plots
+
+```{r}
+volcano <- function(df, s, n_lab = 12) {
+  df <- df %>% filter(!is.na(pvalue)) %>%
+    mutate(status = case_when(!is.na(padj) & padj < 0.05 & log2FC > 0 ~ "Up in PD",
+                              !is.na(padj) & padj < 0.05 & log2FC < 0 ~ "Down in PD",
+                              TRUE ~ "NS"),
+           status = factor(status, levels = c("Up in PD", "Down in PD", "NS")))
+  lab <- df %>% slice_min(pvalue, n = n_lab)
+  p <- ggplot(df, aes(log2FC_shrunk, -log10(pvalue), colour = status)) +
+    geom_point(size = 0.8, alpha = 0.6) +
+    scale_colour_manual(values = c("Up in PD" = "firebrick", "Down in PD" = "royalblue",
+                                   "NS" = "grey70"), drop = FALSE) +
+    labs(title = paste(s, ": PD vs Control"),
+         subtitle = paste0(sum(df$status == "Up in PD"), " up, ", sum(df$status == "Down in PD"),
+                           " down (FDR < 0.05); labels = top ", n_lab, " by p-value"),
+         x = "log2 fold change (shrunken)", y = "-log10 p-value", colour = NULL) +
+    theme_bw()
+  if (has_ggrepel) p + geom_text_repel(data = lab, aes(label = symbol), size = 3,
+                                       colour = "black", max.overlaps = Inf)
+  else p + geom_text(data = lab, aes(label = symbol), size = 3, colour = "black",
+                     check_overlap = TRUE, vjust = -0.6)
+}
+
+for (s in studies) {
+  p <- volcano(res_list[[s]], s)
+  print(p)
+  ggsave(file.path(fig, paste0("M2_volcano_", s, ".png")), p, width = 7, height = 5.5, dpi = 300)
+}
+```
+
+## Overlap and fold-change correlation between cohorts
+
+```{r}
+a <- res_list[["GSE168496"]]; b <- res_list[["GSE136666"]]
+both <- inner_join(
+  a %>% select(gene_id, symbol, lfc_a = log2FC, lfcs_a = log2FC_shrunk, z_a = stat, p_a = pvalue, padj_a = padj),
+  b %>% select(gene_id, lfc_b = log2FC, lfcs_b = log2FC_shrunk, z_b = stat, p_b = pvalue, padj_b = padj),
+  by = "gene_id") %>%
+  filter(!is.na(z_a), !is.na(z_b))
+nrow(both)    # genes tested in both cohorts
+
+# --- overlap of significant genes (FDR < 0.05, and nominal p < 0.05 as a looser view)
+overlap_row <- function(label, sa, sb) {
+  N <- nrow(both); K <- sum(sa); n <- sum(sb); k <- sum(sa & sb)
+  conc <- sum(sa & sb & sign(both$lfc_a) == sign(both$lfc_b))
+  tibble(threshold = label, sig_GSE168496 = K, sig_GSE136666 = n, overlap = k,
+         overlap_same_direction = conc,
+         hypergeom_p = if (k > 0) phyper(k - 1, K, N - K, n, lower.tail = FALSE) else NA_real_)
+}
+overlap_tab <- bind_rows(
+  overlap_row("FDR < 0.05", !is.na(both$padj_a) & both$padj_a < 0.05,
+                            !is.na(both$padj_b) & both$padj_b < 0.05),
+  overlap_row("nominal p < 0.05", both$p_a < 0.05, both$p_b < 0.05))
+write_csv(overlap_tab, file.path(tab, "M2_cohort_overlap.csv"))
+overlap_tab
+
+# --- replication: of genes nominally significant in the larger cohort, how many have the
+#     same direction in the smaller cohort? (binomial test against 50 %)
+rep_tab <- map_dfr(list(all_p05_in_A = both$p_a < 0.05,
+                        FDR_in_A     = !is.na(both$padj_a) & both$padj_a < 0.05),
+                   function(idx) {
+  n <- sum(idx); k <- sum(sign(both$lfc_a[idx]) == sign(both$lfc_b[idx]))
+  tibble(genes = n, same_direction_in_B = k, fraction = if (n > 0) k / n else NA_real_,
+         binom_p = if (n > 0) binom.test(k, n, 0.5)$p.value else NA_real_)
+}, .id = "set")
+write_csv(rep_tab, file.path(tab, "M2_replication_direction.csv"))
+rep_tab
+
+# genes nominally significant in both cohorts with the same direction
+concordant <- both %>%
+  filter(p_a < 0.05, p_b < 0.05, sign(lfc_a) == sign(lfc_b)) %>%
+  arrange(pmax(p_a, p_b))
+write_csv(concordant, file.path(tab, "M2_concordant_genes.csv"))
+head(concordant %>% select(symbol, lfc_a, p_a, padj_a, lfc_b, p_b, padj_b), 20)
+```
+
+```{r}
+# --- fold-change correlation
+cor_one <- function(label, d, x, y) {
+  sp <- cor.test(d[[x]], d[[y]], method = "spearman", exact = FALSE)
+  pe <- cor.test(d[[x]], d[[y]], method = "pearson")
+  tibble(subset = label, measure = x, n_genes = nrow(d),
+         spearman_rho = unname(sp$estimate), spearman_p = sp$p.value,
+         pearson_r = unname(pe$estimate), pearson_p = pe$p.value)
+}
+union_sig <- both %>% filter(p_a < 0.05 | p_b < 0.05)
+cor_tab <- bind_rows(
+  cor_one("all tested genes", both, "lfcs_a", "lfcs_b"),
+  cor_one("all tested genes", both %>% rename(x = z_a, y = z_b), "x", "y") %>% mutate(measure = "Wald statistic"),
+  cor_one("p < 0.05 in either cohort", union_sig, "lfcs_a", "lfcs_b")) %>%
+  mutate(measure = ifelse(measure == "lfcs_a", "shrunken log2FC", measure))
+write_csv(cor_tab, file.path(tab, "M2_foldchange_correlation.csv"))
+cor_tab
+
+both <- both %>% mutate(
+  category = case_when(
+    !is.na(padj_a) & padj_a < 0.05 & !is.na(padj_b) & padj_b < 0.05 ~ "FDR < 0.05 in both",
+    (!is.na(padj_a) & padj_a < 0.05) | (!is.na(padj_b) & padj_b < 0.05) ~ "FDR < 0.05 in one",
+    p_a < 0.05 & p_b < 0.05 ~ "p < 0.05 in both",
+    TRUE ~ "other"),
+  category = factor(category, levels = c("FDR < 0.05 in both", "FDR < 0.05 in one",
+                                         "p < 0.05 in both", "other")))
+
+rho <- cor_tab$spearman_rho[1]
+p_fc <- ggplot(both %>% arrange(category != "other"),
+               aes(lfcs_a, lfcs_b, colour = category)) +
+  geom_hline(yintercept = 0, colour = "grey80") + geom_vline(xintercept = 0, colour = "grey80") +
+  geom_point(aes(size = category != "other"), alpha = 0.6) +
+  scale_size_manual(values = c(`FALSE` = 0.6, `TRUE` = 1.6), guide = "none") +
+  scale_colour_manual(values = c("FDR < 0.05 in both" = "firebrick", "FDR < 0.05 in one" = "darkorange",
+                                 "p < 0.05 in both" = "steelblue", "other" = "grey75")) +
+  labs(title = "PD vs Control log2 fold changes in the two cohorts",
+       subtitle = paste0("Spearman rho = ", round(rho, 3), " (all ", nrow(both), " genes tested in both)"),
+       x = "GSE168496 (shrunken log2FC)", y = "GSE136666 (shrunken log2FC)", colour = NULL) +
+  theme_bw()
+p_fc
+ggsave(file.path(fig, "M2_foldchange_correlation.png"), p_fc, width = 7.5, height = 6, dpi = 300)
+```
+
+## PD risk genes at gene level
+
+```{r}
+risk <- c(SNCA = "ENSG00000145335", LRRK2 = "ENSG00000188906", PRKN = "ENSG00000185345",
+          PINK1 = "ENSG00000158828", GBA1 = "ENSG00000177628")
+
+risk_tab <- expand_grid(gene = names(risk), study = studies) %>%
+  mutate(gene_id = risk[gene]) %>%
+  left_join(bind_rows(res_list, .id = "study") %>% select(-symbol), by = c("study", "gene_id")) %>%
+  mutate(tested = !is.na(baseMean),
+         gene = factor(gene, levels = names(risk)))
+write_csv(risk_tab, file.path(tab, "M2_PD_risk_genes.csv"))
+risk_tab %>% select(gene, study, tested, baseMean, log2FC, lfcSE, pvalue, padj)
+# tested = FALSE means the gene was removed by the low-count filter (state this on the slide)
+```
+
+```{r}
+p_risk <- risk_tab %>% filter(tested) %>%
+  ggplot(aes(log2FC, gene, colour = study)) +
+  geom_vline(xintercept = 0, linetype = 2, colour = "grey60") +
+  geom_pointrange(aes(xmin = log2FC - 1.96 * lfcSE, xmax = log2FC + 1.96 * lfcSE),
+                  position = position_dodge(width = 0.5)) +
+  labs(x = "log2 fold change PD vs Control (95% CI)", y = NULL, colour = NULL) +
+  theme_bw()
+p_risk
+ggsave(file.path(fig, "M2_PD_risk_genes_forest.png"), p_risk, width = 7, height = 4, dpi = 300)
+
+# per-sample normalised counts
+risk_expr <- map_dfr(studies, function(s) {
+  dds <- dds_list[[s]]
+  nc  <- counts(dds, normalized = TRUE)
+  rn  <- strip_ver(rownames(nc))
+  map_dfr(names(risk), function(g) {
+    i <- which(rn == risk[[g]])
+    if (length(i) == 0) return(NULL)
+    tibble(study = s, gene = g, sample = colnames(nc), expr = log2(nc[i[1], ] + 1),
+           condition = colData(dds)$condition)
+  })
+}) %>% mutate(gene = factor(gene, levels = names(risk)))
+
+p_risk_expr <- ggplot(risk_expr, aes(condition, expr, fill = condition)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.6) +
+  geom_jitter(width = 0.15, size = 1.8) +
+  facet_grid(study ~ gene, scales = "free_y") +
+  labs(y = "log2(normalised count + 1)", x = NULL) +
+  theme_bw() + theme(legend.position = "none")
+p_risk_expr
+ggsave(file.path(fig, "M2_PD_risk_genes_expression.png"), p_risk_expr, width = 12, height = 6, dpi = 300)
+```
+
+## check
+
+```{r}
+list.files(base, pattern = "deseq2")   # expect 4 files: results + dds for each cohort
+list.files(tab, pattern = "^M2_")
+```
