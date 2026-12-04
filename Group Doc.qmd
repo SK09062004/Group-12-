@@ -814,7 +814,11 @@ pathways <- msig |>
 length(pathways)   # number of gene sets
 ```
 
+<<<<<<< HEAD
 ## ranked score vectors per cohort
+=======
+##  ranked score vectors per cohort
+>>>>>>> 5fcfd09d03796816163e1b19ea968b0df8665fcf
 
 ```{r}
 # DESeq2: Wald stat (has direction: positive = up in PD)
@@ -931,6 +935,7 @@ for (an in unique(all_res$analysis)) {
   ggsave(file.path(fg_out, paste0("compare_", an, ".png")), p, width = 6, height = 5, dpi = 200)
 }
 ```
+<<<<<<< HEAD
 
 ## M5 Setup
 
@@ -1378,3 +1383,5 @@ list.files(file.path(proj, "results", "figures"), pattern = "^M5_")
 list.files(file.path(proj, "results", "tables"), pattern = "^M5_")
 cat(readLines(file.path(proj, "results", "member5", "m5_summary.txt")), sep = "\n")
 ```
+=======
+>>>>>>> 5fcfd09d03796816163e1b19ea968b0df8665fcf
