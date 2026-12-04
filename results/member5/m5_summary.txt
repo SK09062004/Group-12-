@@ -1,0 +1,42 @@
+Member 5 summary - 2026-12-04 02:45:53 
+
+=== PART A: gene + isoform integration (Fisher) === 
+GSE168496: 14635 genes tested at both levels 
+
+=== PART A: gene + isoform integration (Fisher) === 
+GSE168496: 14635 genes tested at both levels 
+   Gene level only: 24 
+   Isoform level only: 44 
+   Not significant: 14549 
+   Only after combining: 18 
+   Top 'only after combining' genes: PKD1P1, CATSPERG, PLEKHA4, NOTCH4, LINC00499, SYNGAP1, MLLT10, PRR4, PRRC2A, RANBP10 
+GSE136666: 14334 genes tested at both levels 
+   Gene level only: 42 
+   Isoform level only: 122 
+   Not significant: 14129 
+   Only after combining: 41 
+   Top 'only after combining' genes: CSNK2B, PLGLB2, FSTL3, TCN2, AGTR1, CDK7, DCXR, HP1BP3, PSPH, NDUFB8 
+
+fgsea on joint gene+isoform p-values: 
+   GSE168496: 0 gene sets FDR<0.05 
+   GSE168496: 0 gene sets significant ONLY after combining:  
+   GSE136666: 0 gene sets FDR<0.05 
+   GSE136666: 0 gene sets significant ONLY after combining:  
+
+=== PART B: Fisher across cohorts === 
+Genes tested in both cohorts (DESeq2): 23678 
+Fisher on DESeq2 p: 102 genes FDR<0.05; of these 55 change in the same direction in both cohorts 
+Fisher on joint gene+isoform p: 198 genes FDR<0.05 (13169 genes tested at both levels in both cohorts) 
+
+=== PART C: effect-size meta-analysis === 
+Matches metafor::rma (DerSimonian-Laird): TRUE 
+Robust genes (random-effects FDR<0.05 and same direction): 13 (1 up, 12 down in PD) 
+Top robust genes: MRPL20, FABP3, BOLA2, TH, CYTOR, UNC13C, TTR, COX6C, FABP7, SOX18, NDUFA1, PRUNE2, LSM4 
+Genes where cohorts significantly disagree (heterogeneity p<0.05): 1035 
+   SNCA: combined log2FC = -0.35, p = 0.066, FDR = 1 
+   LRRK2: combined log2FC = -0.06, p = 0.54, FDR = 1 
+   PRKN: combined log2FC = -0.06, p = 0.7, FDR = 1 
+   PINK1: combined log2FC = -0.18, p = 0.085, FDR = 1 
+fgsea on combined effect: 483 gene sets FDR<0.05; top up: GOBP_HISTONE_MODIFICATION; GOBP_PEPTIDYL_LYSINE_MODIFICATION; GOMF_HISTONE_BINDING; GOBP_CILIUM_MOVEMENT; top down: HALLMARK_OXIDATIVE_PHOSPHORYLATION; GOBP_GENERATION_OF_PRECURSOR_METABOLITES_AND_ENERGY; GOBP_AEROBIC_RESPIRATION; GOBP_CELLULAR_RESPIRATION 
+
+Done. Figures in results/figures (M5_*), tables in results/tables (M5_*). 

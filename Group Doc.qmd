@@ -814,11 +814,9 @@ pathways <- msig |>
 length(pathways)   # number of gene sets
 ```
 
-<<<<<<< HEAD
+# \## ranked score vectors per cohort
+
 ## ranked score vectors per cohort
-=======
-##  ranked score vectors per cohort
->>>>>>> 5fcfd09d03796816163e1b19ea968b0df8665fcf
 
 ```{r}
 # DESeq2: Wald stat (has direction: positive = up in PD)
@@ -935,7 +933,6 @@ for (an in unique(all_res$analysis)) {
   ggsave(file.path(fg_out, paste0("compare_", an, ".png")), p, width = 6, height = 5, dpi = 200)
 }
 ```
-<<<<<<< HEAD
 
 ## M5 Setup
 
@@ -1073,7 +1070,7 @@ say("\n=== PART A: gene + isoform integration (Fisher) ===")
 for (s in studies) {
   j <- joint[[s]]
   say(s, ": ", nrow(j), " genes tested at both levels")
-  cnt <- count(j, category)
+  cnt <- dplyr::count(j, category)
   for (i in seq_len(nrow(cnt))) say("   ", cnt$category[i], ": ", cnt$n[i])
   top_new <- j |> filter(category == "Only after combining") |> slice_min(p_joint, n = 10)
   if (nrow(top_new) > 0) say("   Top 'only after combining' genes: ", paste(top_new$symbol, collapse = ", "))
@@ -1383,5 +1380,3 @@ list.files(file.path(proj, "results", "figures"), pattern = "^M5_")
 list.files(file.path(proj, "results", "tables"), pattern = "^M5_")
 cat(readLines(file.path(proj, "results", "member5", "m5_summary.txt")), sep = "\n")
 ```
-=======
->>>>>>> 5fcfd09d03796816163e1b19ea968b0df8665fcf
